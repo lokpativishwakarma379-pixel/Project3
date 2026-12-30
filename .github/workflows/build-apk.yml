@@ -1,0 +1,98 @@
+name: Build AuraBeat Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Auto-Unzip & Detect Project Directory
+        id: proj
+        run: |
+          if [ -z "$(find . -maxdepth 3 -name 'settings.gradle' | head -n 1)" ]; then
+            ZIP_FILE=$(find . -maxdepth 3 -name '*.zip' | head -n 1)
+            if [ -n "$ZIP_FILE" ]; then
+              echo "Found ZIP file: $ZIP_FILE - extracting..."
+              unzip -o "$ZIP_FILE" -d _extracted_project
+            fi
+          fi
+          FOUND=$(find . -maxdepth 5 -name 'settings.gradle' | head -n 1)
+          if [ -z "$FOUND" ]; then
+            echo "::error::Could not find settings.gradle or a project .zip in the repository."
+            ls -la
+            exit 1
+          fi
+          DIR=$(dirname "$FOUND")
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Show Detected Project Directory
+        run: |
+          echo "Building Android project from: ${{ steps.proj.outputs.dir }}"
+
+      - name: Bundle Tailwind CSS Offline Inside APK
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          for www_dir in "app/src/main/assets/www" "www"; do
+            if [ -f "$www_dir/index.html" ]; then
+              curl -fsSL https://cdn.tailwindcss.com/3.4.17 -o "$www_dir/tailwind.js"
+              sed -i 's|https://cdn.tailwindcss.com/3.4.17|./tailwind.js|g' "$www_dir/index.html"
+              sed -i 's|https://cdn.tailwindcss.com|./tailwind.js|g' "$www_dir/index.html"
+              echo "Bundled offline tailwind.js into $www_dir"
+            fi
+          done
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configure Pre-installed Android SDK & Install API 35
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          SDKMGR="$(command -v sdkmanager || find "$SDK_DIR/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1)"
+          if [ -z "$SDKMGR" ]; then
+            echo "::error::sdkmanager not found in $SDK_DIR"
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMGR"
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          "$SDKMGR" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AuraBeat-debug-apk
+          path: ${{ steps.proj.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
